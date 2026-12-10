@@ -58,6 +58,11 @@ arrival card shows bare `DEST` with no trip line.
 - Both apps installed at once ("both on") — blocked by StarPath, see above.
 - Bands paired via Zepp Life / Mi Fitness (different companion app).
 - iOS (StarPath is Android-only).
+- Android 16+ **Live Updates** (promoted/`ProgressStyle`) Maps notifications —
+  under investigation (issue #4): one field report (Maps 26.46, Android 17)
+  captured only the ETA `subText`. Recent StarPath builds log the template,
+  chip text (`shortCritical`), and group metadata in the debug dump —
+  please share **Copy debug info** output if navigation stays silent.
 
 ## Report your model
 

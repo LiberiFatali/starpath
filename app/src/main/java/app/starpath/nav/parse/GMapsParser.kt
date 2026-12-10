@@ -21,6 +21,10 @@ import app.starpath.nav.model.NavUpdate
  * @param text android.text — usually the street / next-step detail.
  * @param bigText android.bigText — expanded style text, preferred when present.
  * @param textLines android.textLines — inbox-style lines, last resort.
+ * @param extraLines absolute last resort (appended after textLines): the
+ *   secondary semantic extras Maps may fill instead of the classic fields —
+ *   infoText, summaryText, and the Android 16+ Live Updates chip text
+ *   (`android.shortCriticalText`, issue #4).
  */
 object GMapsParser {
 
@@ -38,12 +42,14 @@ object GMapsParser {
         bigText: String?,
         textLines: List<String>,
         subText: String? = null,
+        extraLines: List<String> = emptyList(),
     ): NavUpdate? {
         val lines = buildList {
             title?.takeIf { it.isNotBlank() }?.let { add(it) }
             bigText?.takeIf { it.isNotBlank() }?.let { add(it) }
             text?.takeIf { it.isNotBlank() }?.let { add(it) }
             addAll(textLines.filter { it.isNotBlank() })
+            addAll(extraLines.filter { it.isNotBlank() })
         }
         if (lines.isEmpty()) return null
 
@@ -85,7 +91,8 @@ object GMapsParser {
             "finding" in t && "route" in t || "searching" in t && "route" in t
     }
 
-    private fun looksLikeTripLine(s: String): Boolean {
+    /** Trip-remaining line heuristic; shared with icon-only update synthesis. */
+    internal fun looksLikeTripLine(s: String): Boolean {
         val t = s.lowercase()
         return "min" in t || "hr" in t ||
             "eta" in t || "·" in s || "km left" in t

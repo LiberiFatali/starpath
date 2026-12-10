@@ -57,8 +57,8 @@ StarPath operates as a zero-network, local companion bridge between Google Maps 
 * **File:** `app/src/main/java/app/starpath/nav/runtime/StarPathListener.kt`
 * **Role:** Extends Android's `NotificationListenerService`.
 * **Behavior:**
-  - Filters strictly for notifications originating from `com.google.android.apps.maps` with `FLAG_ONGOING_EVENT` (navigation phase only — transient Maps pushes are dropped before parsing). Parsed updates additionally pass the `NavGate` validity check (rerouting, known maneuver, or icon verdict); non-navigation content such as crowdsource prompts never reaches the phone card or watch.
-  - Extracts the raw notification extras (`EXTRA_TITLE`, `EXTRA_TEXT`, `EXTRA_BIG_TEXT`, `EXTRA_TEXT_LINES`).
+  - Filters strictly for notifications originating from `com.google.android.apps.maps` with `FLAG_ONGOING_EVENT` (navigation phase only — transient Maps pushes are recorded to the debug ring, then dropped before parsing). Parsed updates additionally pass the `NavGate` validity check (rerouting, known maneuver, or icon verdict); non-navigation content such as crowdsource prompts never reaches the phone card or watch.
+  - Extracts the raw notification extras (`EXTRA_TITLE`, `EXTRA_TEXT`, `EXTRA_BIG_TEXT`, `EXTRA_TEXT_LINES`, plus `subText`/`infoText`/`summaryText`, the Android 16+ Live Updates chip text `shortCritical`, and diagnostics-only `ticker`/template/group metadata).
   - Automatically spins up `KeepAliveService` when an active navigation session starts.
   - Automatically cancels StarPath cards and tears down `KeepAliveService` when Google Maps navigation ends or is dismissed.
 
@@ -134,10 +134,16 @@ If Google updates the Google Maps notification format in your region or language
 
 ### Step 1: Capture Raw Notification Dump (no adb needed)
 
-Open StarPath → **Last Maps notification** → **Copy/Share debug info**. It shows,
-for the most recent Maps post: winning source (`EXTRAS` vs `NONE`), parsed
-maneuver/street/trip, all captured text fields, the icon-classifier
-verdict + score, mask + per-direction scores, and any error. Paste it into the bug report.
+Open StarPath → **Last Maps notification** → **Copy/Share debug info**. It shows
+a ring of the **last 5 Maps posts** (newest first), including posts that were
+dropped (not ongoing) or skipped (delivery blocked) — each with: winning
+source (`EXTRAS` / `ICON` / `NONE`), parsed maneuver/street/trip, all captured
+text fields (`title`, `text`, `bigText`, `textLines`, `subText`, `infoText`,
+`summaryText`, the Android 16+ Live Updates chip text `shortCritical`,
+`ticker`), notification metadata (`flags`, group summary, channel,
+`template` — e.g. `ProgressStyle`, Live Updates promotion request,
+`largeIcon` presence), and the icon-classifier verdict + score, mask +
+per-direction scores. Paste it into the bug report.
 
 With USB debugging, alternatively:
 ```bash
@@ -184,7 +190,11 @@ it reads Maps' arrow **pixels** and re-emits the verdict as a **text mark**
 
 **Decision order** (`StarPathListener` → `MapsRemoteParser.parseOutcome`):
 
-1. **Icon match** (`IconClassifier`): always tried on ENROUTE frames.
+1. **Icon match** (`IconClassifier`): tried on ENROUTE frames *and* when the
+   text parse produced nothing at all (icon-only frames — e.g. Android 16+
+   Live Updates layouts that leave the classic extras empty, issue #4 —
+   synthesize the update from the arrow alone via `resolveUpdate`, source
+   `ICON`, empty street, trip line from `subText` when it looks like one).
    Confident verdict wins (language-free; immune to ambiguous phrasing like
    bare `toward X` — field case `turn_right_with_toward_text`: right-turn
    arrow with "toward …" text).
@@ -212,8 +222,11 @@ it reads Maps' arrow **pixels** and re-emits the verdict as a **text mark**
    logged to the `LastParse` debug dump for field harvesting.
 2. **Text verb** (`GMapsParser`, English only): fallback for
    icon-missing/low-confidence frames; extras only
-   (`title → bigText → text → textLines`;
-   `subText` feeds the trip line only, never distance). Set the phone locale
+   (`title → bigText → text → textLines → infoText/summaryText/shortCritical`
+   — the last three as absolute last resort, `shortCritical` being the
+   Android 16+ Live Updates chip text; `subText` feeds the trip line only,
+   never distance; `ticker` is logged for diagnostics but never parsed).
+   Set the phone locale
    to English so Maps emits English strings; street names pass through
    verbatim (diacritics kept). Proven cases: `Turn left … → ◀◀`,
    `Head straight/up … → ▲▲`, bare `toward X → ?` and compass
@@ -241,11 +254,15 @@ render mark + street. Rerouting never latches: any live ENROUTE instruction
 with a street clears a stale REROUTING card even when weak (`?` + street,
 field: `no_text_rerouting`) — see `NavGate.shouldForward(update, appliedIcon, lastPosted)`.
 
-**Files:** `nav/MapsRemoteParser.kt` (extras + largeIcon pixels + `Outcome`),
+**Files:** `nav/MapsRemoteParser.kt` (extras + largeIcon pixels + `Outcome` +
+`PostInfo` snapshot, icon-first arbitration in `resolveUpdate`),
 `nav/IconClassifier.kt` (pure, JVM-tested), `nav/GMapsParser.kt` (keyword
-fallback), `nav/LastParse.kt` + `MainActivity` debug card (phone-only
-diagnostics). Tests: `IconClassifierTest` (polarity/shift/noise/blank/thick-field-hooks),
-`GMapsParserTest` (`toward`→`?` defer-to-icon, subText trip-only).
+fallback), `nav/LastParse.kt` (5-post debug ring incl. dropped/skipped posts)
++ `MainActivity` debug card (phone-only diagnostics). Tests:
+`IconClassifierTest` (polarity/shift/noise/blank/thick-field-hooks),
+`MapsRemoteParserTest` (icon-only synthesis, DEST suppression, icon-over-text
+notes), `GMapsParserTest` (`toward`→`?` defer-to-icon, subText trip-only,
+Live Updates chip text).
 
 ---
 
