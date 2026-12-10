@@ -32,9 +32,14 @@ class StarPathListener : NotificationListenerService() {
         if (sbn.packageName != GMapsParser.MAPS_PACKAGE) return
         // Navigation phase only: Maps posts active navigation as ongoing.
         // Transient Maps pushes (crowdsource "Has it closed?" prompts, shares)
-        // are never ongoing — drop them before parsing so nothing reaches
-        // the phone card or the watch outside navigation.
-        if (!sbn.notification.flags.hasFlag(Notification.FLAG_ONGOING_EVENT)) return
+        // are never ongoing — record what they contained, then drop them
+        // before parsing so nothing reaches the phone card or the watch
+        // outside navigation. The record matters when Maps changes its
+        // notification layout (issue #4).
+        if (!sbn.notification.flags.hasFlag(Notification.FLAG_ONGOING_EVENT)) {
+            LastParse.storeDropped(MapsRemoteParser.readPostInfo(sbn), "not ongoing")
+            return
+        }
         // Single-path gate over the stored one-time choice (chosen at first
         // run, refreshed on every MainActivity open — no per-post probing).
         // Blocked states start nothing: no parsing, no KeepAlive, one notice
@@ -43,7 +48,7 @@ class StarPathListener : NotificationListenerService() {
             getSharedPreferences(NavFormatter.PREFS_FILE, MODE_PRIVATE),
         ) { DeliveryPaths.isInstalled(packageManager, it) }
         if (!path.isDeliverable) {
-            LastParse.storeSkipped(blockedReason(path))
+            LastParse.storeSkipped(blockedReason(path), MapsRemoteParser.readPostInfo(sbn))
             if (!blockedNotified) {
                 notifier.postBlockedNotice(path)
                 blockedNotified = true

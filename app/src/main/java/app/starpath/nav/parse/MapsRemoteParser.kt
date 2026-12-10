@@ -5,6 +5,7 @@ import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.drawable.BitmapDrawable
 import android.os.Build
+import android.os.Bundle
 import android.service.notification.StatusBarNotification
 import app.starpath.nav.model.NavManeuver
 import app.starpath.nav.model.NavState
@@ -24,18 +25,50 @@ import app.starpath.nav.model.NavUpdate
 object MapsRemoteParser {
 
     /** Where the winning update came from. */
-    enum class Source { EXTRAS, NONE }
+    enum class Source { EXTRAS, ICON, NONE }
+
+    /**
+     * Hidden framework extra (API 36+): the Live Updates status-chip text,
+     * set via `Builder.setShortCriticalText`. Google Maps is the reference
+     * adopter of promoted/Live-Update navigation notifications, which can
+     * leave the classic title/text extras empty (issue #4).
+     */
+    private const val SHORT_CRITICAL_TEXT_KEY = "android.shortCriticalText"
+
+    /**
+     * sbn + extras snapshot for the [LastParse] debug ring. Pure data, so
+     * `LastParse` stays Android-free. Captured for every Maps post — parsed,
+     * dropped (not ongoing), or blocked — so a notification-format change
+     * shows what Maps actually posted instead of silently vanishing.
+     */
+    data class PostInfo(
+        val id: Int,
+        val tag: String?,
+        val groupKey: String,
+        val isGroup: Boolean,
+        val isGroupSummary: Boolean,
+        val ongoing: Boolean,
+        val flagsHex: String,
+        val channel: String,
+        /** Style class short name, e.g. `ProgressStyle` ("" when default). */
+        val template: String,
+        /** `android.requestPromotedOngoing` — Live Updates promotion request. */
+        val promoted: Boolean,
+        val hasLargeIcon: Boolean,
+        /** All known text fields (blanks kept) incl. the Live Updates chip text. */
+        val texts: Map<String, String>,
+    )
 
     /**
      * Full pipeline result for one Maps post, including everything the
      * on-device debug screen needs. [iconManeuver] is the classifier verdict
      * on the Maps arrow pixels (null when no icon was captured);
      * [appliedIcon] is true when the icon decided the final maneuver.
+     * [info] is the raw sbn/extras snapshot for the debug ring.
      */
     data class Outcome(
         val update: NavUpdate?,
         val source: Source,
-        val texts: Map<String, String>,
         val iconManeuver: NavManeuver?,
         val iconScore: Double,
         val appliedIcon: Boolean,
@@ -44,7 +77,96 @@ object MapsRemoteParser {
         val maskArt: String = "",
         /** Confidence per direction, e.g. "L=0.86 R=0.00 U=0.00". */
         val headScores: String = "",
+        val info: PostInfo? = null,
     )
+
+    /**
+     * Every text field StarPath knows about, blanks included so the debug
+     * ring shows exactly what Maps sent. `shortCritical` is the Live Updates
+     * chip text; `ticker` is diagnostics-only (deprecated, often noise — it
+     * must not poison street extraction, so it is never parsed).
+     */
+    fun readTexts(extras: Bundle, ticker: CharSequence?): LinkedHashMap<String, String> = linkedMapOf(
+        "title" to extras.getString(Notification.EXTRA_TITLE).orEmpty(),
+        "text" to extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty(),
+        "bigText" to extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty(),
+        "textLines" to (extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            ?.joinToString(" | ") { it.toString() }.orEmpty()),
+        "subText" to extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty(),
+        "infoText" to extras.getCharSequence(Notification.EXTRA_INFO_TEXT)?.toString().orEmpty(),
+        "summaryText" to extras.getCharSequence(Notification.EXTRA_SUMMARY_TEXT)?.toString().orEmpty(),
+        "shortCritical" to extras.getString(SHORT_CRITICAL_TEXT_KEY).orEmpty(),
+        "ticker" to ticker?.toString().orEmpty(),
+    )
+
+    /**
+     * sbn/extras snapshot without parsing — cheap enough to run for posts
+     * that are dropped before parsing (not ongoing) or blocked from delivery.
+     */
+    @Suppress("DEPRECATION")
+    fun readPostInfo(sbn: StatusBarNotification): PostInfo {
+        val notification = sbn.notification
+        val extras = notification.extras
+        return PostInfo(
+            id = sbn.id,
+            tag = sbn.tag,
+            groupKey = sbn.groupKey.orEmpty(),
+            isGroup = sbn.isGroup,
+            isGroupSummary = (notification.flags and Notification.FLAG_GROUP_SUMMARY) != 0,
+            ongoing = (notification.flags and Notification.FLAG_ONGOING_EVENT) != 0,
+            flagsHex = "0x" + Integer.toHexString(notification.flags),
+            channel = notification.channelId.orEmpty(),
+            template = extras.getString(Notification.EXTRA_TEMPLATE).orEmpty()
+                .substringAfterLast('.').substringAfterLast('$'),
+            promoted = extras.getBoolean("android.requestPromotedOngoing", false),
+            hasLargeIcon = notification.getLargeIcon() != null,
+            texts = readTexts(extras, notification.tickerText),
+        )
+    }
+
+    internal data class Resolved(
+        val update: NavUpdate?,
+        val source: Source,
+        val appliedIcon: Boolean,
+        val note: String,
+    )
+
+    /**
+     * Pure icon-vs-text arbitration (JVM-tested): the final update when the
+     * icon verdict is confident.
+     * - Text verdict exists: the icon overrides its maneuver ([Source.EXTRAS]
+     *   kept, [Resolved.appliedIcon] true), with a note only when it changed.
+     * - No text verdict ([textUpdate] null, e.g. Live Update layouts with
+     *   empty extras): synthesize the update from the icon alone —
+     *   [Source.ICON], empty street (never a fake street), trip line only
+     *   when [tripCandidate] looks like one (subText feeds the trip line
+     *   only, never distance).
+     * - A DESTINATION verdict far from arrival is suppressed: far away the
+     *   icon is a lookalike (roundabout loop, pin+road), so keep the text
+     *   verdict or stay null — never a false DEST.
+     */
+    internal fun resolveUpdate(
+        textUpdate: NavUpdate?,
+        icon: NavManeuver,
+        tripCandidate: String,
+    ): Resolved {
+        val trip = tripCandidate.takeIf { GMapsParser.looksLikeTripLine(it) }.orEmpty()
+        if (textUpdate == null) {
+            if (icon == NavManeuver.DESTINATION && !GMapsParser.isPlausibleDestination(trip)) {
+                return Resolved(null, Source.NONE, false, " icon DEST suppressed (trip far)")
+            }
+            return Resolved(NavUpdate(icon, "", trip, NavState.ENROUTE), Source.ICON, true, "")
+        }
+        if (icon == NavManeuver.DESTINATION && !GMapsParser.isPlausibleDestination(textUpdate.tripLine)) {
+            return Resolved(textUpdate, Source.EXTRAS, false, " icon DEST suppressed (trip far)")
+        }
+        val note = when {
+            textUpdate.maneuver == icon -> ""
+            textUpdate.maneuver == NavManeuver.UNKNOWN -> " icon→$icon"
+            else -> " icon→$icon over text ${textUpdate.maneuver}"
+        }
+        return Resolved(textUpdate.copy(maneuver = icon), Source.EXTRAS, true, note)
+    }
 
     /**
      * End-to-end parse: largeIcon pixels first, extras text as fallback.
@@ -52,50 +174,36 @@ object MapsRemoteParser {
      * usable" and the caller should skip the post.
      */
     fun parseOutcome(sbn: StatusBarNotification, context: Context): Outcome {
-        val extras = sbn.notification.extras
-        val extrasSummary = linkedMapOf(
-            "title" to extras.getString(Notification.EXTRA_TITLE).orEmpty(),
-            "text" to extras.getCharSequence(Notification.EXTRA_TEXT)?.toString().orEmpty(),
-            "bigText" to extras.getCharSequence(Notification.EXTRA_BIG_TEXT)?.toString().orEmpty(),
-            "textLines" to (extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
-                ?.joinToString(" | ") { it.toString() }.orEmpty()),
-            "subText" to extras.getCharSequence(Notification.EXTRA_SUB_TEXT)?.toString().orEmpty(),
-        )
-
+        val info = readPostInfo(sbn)
+        val texts = info.texts
+        val rawTextLines = sbn.notification.extras
+            .getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
+            ?.map { it.toString() }.orEmpty()
         var update = GMapsParser.parse(
-            title = extrasSummary["title"],
-            text = extrasSummary["text"],
-            bigText = extrasSummary["bigText"],
-            textLines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES)
-                ?.map { it.toString() }.orEmpty(),
-            subText = extrasSummary["subText"],
+            title = texts["title"],
+            text = texts["text"],
+            bigText = texts["bigText"],
+            textLines = rawTextLines,
+            subText = texts["subText"],
+            extraLines = listOfNotNull(texts["infoText"], texts["summaryText"], texts["shortCritical"]),
         )
-        val source = if (update != null) Source.EXTRAS else Source.NONE
+        var source = if (update != null) Source.EXTRAS else Source.NONE
 
-        if (update == null) {
-            return Outcome(
-                update = null,
-                source = Source.NONE,
-                texts = extrasSummary.filterValues { it.isNotBlank() },
-                iconManeuver = null,
-                iconScore = 0.0,
-                appliedIcon = false,
-                note = "no parsable content",
-            )
-        }
-
-        // Icon-first: the arrow is the direction signal (language-free,
-        // immune to ambiguous phrasing like bare "toward X" — field case
-        // turn_right_with_toward_text). Text is the fallback for icon-missing
-        // or low-confidence frames; moments (topMeanX − bottomMeanX) ignore
-        // shaft thickness/style.
+        // Icon-first, independent of the text verdict: the arrow is the
+        // direction signal (language-free, immune to ambiguous phrasing like
+        // bare "toward X" — field case turn_right_with_toward_text). Text is
+        // the fallback for icon-missing or low-confidence frames; moments
+        // (topMeanX − bottomMeanX) ignore shaft thickness/style. The
+        // classifier also runs when the text parse failed, so icon-only
+        // frames (Live Updates layouts with empty extras, issue #4) still
+        // produce a turn instead of dying as "no parsable content".
         var iconManeuver: NavManeuver? = null
         var iconScore = 0.0
         var appliedIcon = false
         var maskArt = ""
         var headScores = ""
         var suppressNote = ""
-        if (update.state == NavState.ENROUTE) {
+        if (update == null || update.state == NavState.ENROUTE) {
             val pixels = parseIconPixels(sbn, context)
             if (pixels != null) {
                 val detail = IconClassifier.classifyDetailed(pixels)
@@ -113,32 +221,32 @@ object MapsRemoteParser {
                     "$tag=%.2f".format(s)
                 }
                 if (detail.maneuver != NavManeuver.UNKNOWN) {
-                    // A destination pin only appears at arrival: far from it
-                    // the icon is a lookalike (e.g. roundabout loop), so stay
-                    // on the text verdict instead of posting a false DEST.
-                    if (detail.maneuver == NavManeuver.DESTINATION &&
-                        !GMapsParser.isPlausibleDestination(update.tripLine)
-                    ) {
-                        suppressNote = " icon DEST suppressed (trip far)"
-                    } else {
-                        if (update.maneuver != detail.maneuver) {
-                            suppressNote = if (update.maneuver == NavManeuver.UNKNOWN) {
-                                " icon→${detail.maneuver}"
-                            } else {
-                                " icon→${detail.maneuver} over text ${update.maneuver}"
-                            }
-                        }
-                        update = update.copy(maneuver = detail.maneuver)
-                        appliedIcon = true
-                    }
+                    val resolved = resolveUpdate(update, detail.maneuver, texts["subText"].orEmpty())
+                    update = resolved.update
+                    if (update != null) source = resolved.source
+                    appliedIcon = resolved.appliedIcon
+                    suppressNote = resolved.note
                 }
             }
+        }
+
+        if (update == null) {
+            return Outcome(
+                update = null,
+                source = Source.NONE,
+                iconManeuver = iconManeuver,
+                iconScore = iconScore,
+                appliedIcon = appliedIcon,
+                note = "no parsable content" + suppressNote,
+                maskArt = maskArt,
+                headScores = headScores,
+                info = info,
+            )
         }
 
         return Outcome(
             update = update,
             source = source,
-            texts = extrasSummary.filterValues { it.isNotBlank() },
             iconManeuver = iconManeuver,
             iconScore = iconScore,
             appliedIcon = appliedIcon,
@@ -148,6 +256,7 @@ object MapsRemoteParser {
                 append("source=$source")
                 append(suppressNote)
             },
+            info = info,
         )
     }
 

@@ -195,6 +195,57 @@ class GMapsParserTest {
     }
 
     @Test
+    fun `live updates critical text parses when classic extras empty`() {
+        // Issue #4 field report (Maps 26.46 / Android 17): only subText
+        // arrived; the suspected Live Updates chip text carries the turn.
+        val u = GMapsParser.parse(
+            title = null,
+            text = null,
+            bigText = null,
+            textLines = emptyList(),
+            subText = "Arrive 19:58",
+            extraLines = listOf("Turn right onto Oak St"),
+        )!!
+        assertEquals(NavManeuver.TURN_RIGHT, u.maneuver)
+        assertEquals("Oak St", u.street)
+        // "Arrive 19:58" is an ETA clock, not a trip-remaining line.
+        assertEquals("", u.tripLine)
+    }
+
+    @Test
+    fun `extra lines are last resort behind title`() {
+        val u = GMapsParser.parse(
+            title = "Turn left in 200 m onto Nguyen Hue",
+            text = "Nguyen Hue",
+            bigText = null,
+            textLines = emptyList(),
+            extraLines = listOf("Turn right onto Oak St"),
+        )!!
+        assertEquals(NavManeuver.TURN_LEFT, u.maneuver)
+        assertEquals("Nguyen Hue", u.street)
+    }
+
+    @Test
+    fun `extra lines feed trip fallback when trip-like`() {
+        val u = GMapsParser.parse(
+            title = "Turn right in 300 m",
+            text = "Cach Mang Thang 8",
+            bigText = null,
+            textLines = emptyList(),
+            extraLines = listOf("13 min · 3.5 km · 19:22 ETA"),
+        )!!
+        assertEquals(NavManeuver.TURN_RIGHT, u.maneuver)
+        assertEquals("13 min · 3.5 km · 19:22 ETA", u.tripLine)
+    }
+
+    @Test
+    fun `blank extra lines do not create updates`() {
+        assertNull(
+            GMapsParser.parse(null, null, null, emptyList(), extraLines = listOf("", "  ")),
+        )
+    }
+
+    @Test
     fun `far trip remaining makes destination icon implausible`() {
         // Field regression roundabout_right: DEST lookalike with 3.5 km
         // remaining must suppress; true arrivals (150 m, 10 m) still apply.

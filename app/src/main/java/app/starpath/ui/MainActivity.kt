@@ -568,7 +568,7 @@ class MainActivity : Activity() {
 
     private fun refreshLastParse() {
         if (::lastParseView.isInitialized) {
-            lastParseView.text = LastParse.current
+            lastParseView.text = LastParse.debugDump()
         }
     }
 }
